@@ -10,7 +10,7 @@ require (
 	github.com/flatcar/ignition v0.36.2
 	github.com/google/go-cmp v0.7.0
 	github.com/google/uuid v1.6.0
-	github.com/metal-stack/api v0.12.1-0.20261210091134-20f5b72a457f
+	github.com/metal-stack/api v0.13.0
 	github.com/metal-stack/v v1.0.3
 	github.com/samber/lo v1.53.0
 	github.com/spf13/afero v1.15.0
