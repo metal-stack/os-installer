@@ -27,7 +27,7 @@ Research sources: the zebra-rs YANG modules (`zebra-rs/yang/*.yang`), `docs/sche
 | `bestpath as-path multipath-relax` | `afi-safi <af> { maximum-paths 64; bestpath { as-path { multipath-relax true; } } }` | ✅ (ECMP via RTA_MULTIPATH, 26.8.4) |
 | `bgp listen range 0.0.0.0/0 peer-group LOCAL`, `remote-as internal` | `dynamic-neighbors { listen-limit N; listen-range 0.0.0.0/0 { neighbor-group LOCAL; } }`. The group needs a **numeric** remote-as (the machine ASN, which we have). iBGP accepted by the schema. Since 26.12.2 a silent connection gets NOTIFICATION after 240 s in OpenSent, so it no longer holds a `listen-limit` slot forever | ⚠ verify iBGP and raise listen-limit |
 | `redistribute connected` | `afi-safi/redistribute/connected` | ✅ |
-| **`redistribute kernel`** (global VRF) | Still only under `router bgp vrf … afi-safi ipv4\|ipv6 redistribute kernel` in v26.12.3. Global `redistribute` accepts `connected`, `static`, `isis`, `ospf` (`zebra-bgp-redistribute.yang`). The `kernel-route-exchange` leaf belongs to EVPN (`zebra-bgp-evpn.yang`, Type-5 install), so it is not a replacement | ❌ **gap** (still open) |
+| **`redistribute kernel`** (global VRF) | Still only under `router bgp vrf … afi-safi ipv4\|ipv6 redistribute kernel` in v26.12.3. Global `redistribute` accepts `connected`, `static`, `isis`, `ospf` (`zebra-bgp-redistribute.yang`). `redistribute static` is **not** a substitute; see **`redistribute static` vs FRR `redistribute kernel`**. The `kernel-route-exchange` leaf belongs to EVPN (`zebra-bgp-evpn.yang`, Type-5 install), so it is not a replacement either | ❌ **gap** (still open, but small upstream change) |
 | `bgp as-path access-list SELF permit ^$` | `as-path-set SELF { members "…"; }`, FRR-compatible regex including `_` (`config.yang`, `list as-path-set`) | ✅ syntax, see next row for semantics |
 | `route-map only-self-out` (no transit through the machine) | `policy only-self-out { entry 10 { match { as-path SELF; } action permit; } entry 99 { action deny; } }` attached via `neighbor-group TOR policy out`. **Difference from FRR:** zebra-rs prepends the local AS (`ebgp_egress_aspath`, `route.rs:17610` in `route_update_ipv4`) **before** it runs the outbound policy (`route_apply_policy_out`). An FRR outbound route-map sees the path before the prepend. A literal `^$` would therefore match nothing and the TOR would get **no routes**. The equivalent is `^<machine-ASN>$` (e.g. `^4200003073$`), which the template can render from `.ASN` | ⚠ **workaround, verify in lab** (was ❌) |
 | `route-map local-in` / `set weight 32768` (locally announced service IPs from LOCAL beat the same prefix from the TOR) | `policy local-in { entry 10 { set { weight 32768; } action permit; } }` attached via `neighbor-group LOCAL policy in`. Dynamic neighbors inherit the policy of the group their listen-range names. `set local-preference`, `set community … additive`, `match weight` also exist | ✅ (was ❌; check path selection in the lab) |
@@ -62,12 +62,32 @@ So two of the three machine blockers were wrong conclusions from incomplete rese
 |---|---|---|
 | `only-self-out` (AS-path `^$`) | ❌ blocker | ⚠ **possible with a different regex**: the outbound policy sees the path *after* the local-AS prepend (`route.rs:17610` before `route_apply_policy_out`), so render `^<ASN>$` instead of `^$`. This comes from reading the code; prove it in the lab (TOR receives own and LOCAL routes, but no routes learned from the other TOR) |
 | `set weight 32768` on LOCAL | ❌ blocker | ✅ `set weight` exists, inherited by dynamic neighbors |
-| `redistribute kernel` (default VRF) | ❌ gap | ❌ **still open** |
+| `redistribute kernel` (default VRF) | ❌ gap | ❌ **still open**. `redistribute static` only covers zebra-rs-configured statics, not foreign kernel routes. The internal plumbing exists, only the global config leaf is missing |
 | Offline validation | ❌ | ❌ still none. `vtyctl` has `apply/clear/show/watch/vtysh/mcp/config-db` and no check/dry-run; `apply` needs a running daemon |
 | Debian 13 package | ❌ | ❌ still Ubuntu 22.04/24.04/26.04 only (`.github/workflows/release.yaml`) |
 | RA interval knob | ⚠ | ⚠ unchanged, only `send-advertisements` |
 | Keepalive knob | ✅ (derived) | unchanged |
 | `remote-as internal` on a group | ⚠ numeric only | unchanged |
+
+### `redistribute static` vs FRR `redistribute kernel`
+They mean different things. zebra-rs `static` is FRR `static` (staticd), not FRR `kernel`.
+
+How zebra-rs classifies a route it reads from the kernel (`zebra-rs/src/fib/netlink/handle.rs`, around line 6905, `kernel_protocol`):
+
+| Kernel `proto` of the route | zebra-rs RIB type | Picked up by |
+|---|---|---|
+| `RTPROT_ZEBRA` (11): statics zebra-rs installed from **its own** config | `Static` | `redistribute static` |
+| `boot`, `static` (iproute2 default / `proto static`), `kernel`, CNI/bird/other numbers: routes **someone else** installed | `Kernel` | only `redistribute kernel` (`BgpRedistSource::Kernel`), and only per VRF today |
+| `RTPROT_RA` not installed by zebra-rs | `Kernel` | same as above |
+| `RTPROT_DHCP` not installed by zebra-rs | `Dhcp` | **nothing**. BGP's `redist_source()` (`src/bgp/inst.rs:7997`) maps only Kernel/Connected/Static/Isis/Ospf. FRR treats such routes as kernel routes |
+
+The `bdd/docs/bgp_vrf_redistribute.md` scenario agrees: its "static" route is `10.2.0.0/24 via 10.1.0.2` from the zebra-rs config file (`z1-1.yaml`), not one added with `ip route`.
+
+One exception: on startup, zebra-rs may **adopt** an `RTPROT_STATIC` route (`legacy_static`, from an older zebra-rs) when its own static config has the same route. Otherwise an operator's `proto static` route stays `Kernel`.
+
+What this means for us:
+- `redistribute static` would only replace `redistribute kernel` if os-installer (or whoever installs those routes today) wrote them into the zebra-rs config instead of the kernel. That doesn't work for routes created at runtime by customer software (CNI, keepalived, …).
+- The missing piece upstream is small. The default instance already has all the internal plumbing: `BgpRedistSource::Kernel`, `REDIST_SOURCES` in `src/bgp/config.rs:3697`, the RIB mapping, and the per-row redistribute policy. Only the YANG `container kernel` under global `afi-safi/redistribute` and its config callback are missing. The VRF variant has them (`config.rs:6235`, `vrf_config.rs:1813`). This is a good candidate for an upstream PR. It should also decide whether `RTPROT_DHCP` routes count as kernel routes, as they do in FRR.
 
 ### New in 26.12.2 / 26.12.3 that matters for machines
 - **Redistribute policies are now applied (26.12.3).** Before, `redistribute <src> policy <name>` was stored but never evaluated. An unresolved policy name now denies every route of that redistribute row. Redistributed routes get weight 32768, like in FRR.
@@ -202,9 +222,9 @@ For firewalls it is **not feasible today**. The EVPN/VXLAN basics exist, but loc
 3. Test the open points (start from the draft config in **Re-check v26.12.3**):
    - `only-self-out` with `^<ASN>$`: the TOR gets connected and LOCAL-learned routes, but none of the routes learned from the other TOR (no transit). Also confirm that `^$` matches nothing, to prove the prepend order.
    - A MetalLB/GoBGP peer on the LOCAL listen range comes up via iBGP, and its route wins against the same prefix from a TOR (`set weight 32768`).
-   - `redistribute kernel`: find out which kernel routes metal-stack machines actually need announced. If they are few and known, `redistribute static` with zebra-rs static routes may be enough. Otherwise ask upstream.
+   - `redistribute kernel`: find out which kernel routes metal-stack machines actually need announced, and with which `proto`: `ip -d route show table main`. Check whether customer components add routes at runtime. Routes os-installer controls could move into the zebra-rs static config (`redistribute static`). Runtime routes need the upstream global `redistribute kernel` (a small PR, see above).
    - VRF sweep: confirm that a VRF device not in the config disappears after 120 s, and decide whether that is acceptable on machines.
-4. Open upstream issues/PRs for: global `redistribute kernel`, an opt-out from the VRF sweep without `--feature sonic`, RA interval, an offline config check, and a Debian 13 package. Also ask upstream to document (or make configurable) that outbound policies see the prepended AS_PATH, which is FRR-incompatible.
+4. Open upstream issues/PRs for: global `redistribute kernel` (plumbing exists; add the YANG leaf and callback for the default instance, and decide on `RTPROT_DHCP`), an opt-out from the VRF sweep without `--feature sonic`, RA interval, an offline config check, and a Debian 13 package. Also ask upstream to document (or make configurable) that outbound policies see the prepended AS_PATH, which is FRR-incompatible.
 
 ### Phase 1: os-installer support (only once Phase 0 is green)
 - New package `pkg/zebrars/` that mirrors `pkg/frr/`. Reuse:
