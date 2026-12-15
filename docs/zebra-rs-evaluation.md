@@ -1,0 +1,225 @@
+# zebra-rs instead of FRR on metal-stack machines — gap analysis and plan
+
+> Status: evaluation / not started.
+> - First research: 2026-12-03 against zebra-rs 26.12.1.
+> - Machine section re-checked: 2026-12-15 against **v26.12.3** (tag `v26.12.3`, commit `69eda4c`), by reading the source (`zebra-rs/yang/config.yang`, `zebra-rs/src/bgp/route.rs`, `vtyctl/src/main.rs`). See **Re-check v26.12.3**.
+> - Re-check the zebra-rs gaps before implementing; the project moves fast.
+
+## Context
+Machines get their BGP config from os-installer: `pkg/frr/frr.go` renders `frr.machine.tpl` into `/etc/frr/frr.conf`, checks it with `vtysh --dryrun` and gets called from `pkg/installer/os/common/configure_network.go:21-28`. The question is whether zebra-rs (https://github.com/zebra-rs/zebra-rs, Rust, AGPL-3.0, release 26.12.1) can replace FRR for the **machine** config (`pkg/frr/test/frr.conf.machine`). Firewalls (`pkg/frr/test/frr.conf.firewall`) are covered in the dedicated section **Firewall findings**.
+
+Research sources: the zebra-rs YANG modules (`zebra-rs/yang/*.yang`), `docs/schema-paths.txt`, `CHANGELOG.yaml`, `packaging/`, `docs/design/bgp-multipath.md`. The docs site could not be read. Anything marked "unverified" needs a lab test.
+
+## Gap analysis: machine config, line by line
+
+| FRR construct (frr.conf.machine) | zebra-rs equivalent | Status |
+|---|---|---|
+| `frr defaults datacenter` | No profile. Every implied default must be set explicitly: `maximum-paths` (zebra-rs default **1**), timers, RFC 8212 ebgp-requires-policy behaviour (unverified) | ⚠ manual |
+| `hostname`, `bgp router-id`, 4-byte ASN | `global/router-id`, `global/as` | ✅ |
+| `allow-reserved-ranges` | Not found | ❓ verify whether needed |
+| `log syslog debugging`, `debug bgp …` | journald only; per-neighbor `tracing` leaves | ✅ (different) |
+| `interface lanX` / `no ipv6 nd suppress-ra` | `interface lanX { ipv6 { router-advertisements { send-advertisements true; } } }` | ✅ |
+| `ipv6 nd ra-interval 6` | No knob; runtime defaults (3 initial RAs, RS answered in under 500 ms) | ⚠ minor |
+| `no zebra nexthop kernel enable` | No equivalent found. zebra-rs uses kernel nexthop objects (26.11.2) | ❓ verify behaviour |
+| `neighbor lanX interface peer-group TOR`, `remote-as external` | `interface-neighbor lanX { remote-as external; }`. RFC 8950 is automatic. The session comes up only after an RA from the TOR | ✅ (added 2026-08, young) |
+| peer-group `TOR` | `neighbor-group TOR { policy { out …; } afi-safi …; }` + `interface-neighbor lanX { remote-as external; neighbor-group TOR; }`. The interface-neighbor inherits the group's policy and afi-safi (`zebra-bgp-interface-neighbor.yang`, leaf `neighbor-group`) | ✅ |
+| `timers 2 8` | Only `hold-time 8`; keepalive is derived as hold/3, which gives 2 | ✅ |
+| `bestpath as-path multipath-relax` | `afi-safi <af> { maximum-paths 64; bestpath { as-path { multipath-relax true; } } }` | ✅ (ECMP via RTA_MULTIPATH, 26.8.4) |
+| `bgp listen range 0.0.0.0/0 peer-group LOCAL`, `remote-as internal` | `dynamic-neighbors { listen-limit N; listen-range 0.0.0.0/0 { neighbor-group LOCAL; } }`. The group needs a **numeric** remote-as (the machine ASN, which we have). iBGP accepted by the schema. Since 26.12.2 a silent connection gets NOTIFICATION after 240 s in OpenSent, so it no longer holds a `listen-limit` slot forever | ⚠ verify iBGP and raise listen-limit |
+| `redistribute connected` | `afi-safi/redistribute/connected` | ✅ |
+| **`redistribute kernel`** (global VRF) | Still only under `router bgp vrf … afi-safi ipv4\|ipv6 redistribute kernel` in v26.12.3. Global `redistribute` accepts `connected`, `static`, `isis`, `ospf` (`zebra-bgp-redistribute.yang`). The `kernel-route-exchange` leaf belongs to EVPN (`zebra-bgp-evpn.yang`, Type-5 install), so it is not a replacement | ❌ **gap** (still open) |
+| `bgp as-path access-list SELF permit ^$` | `as-path-set SELF { members "…"; }`, FRR-compatible regex including `_` (`config.yang`, `list as-path-set`) | ✅ syntax, see next row for semantics |
+| `route-map only-self-out` (no transit through the machine) | `policy only-self-out { entry 10 { match { as-path SELF; } action permit; } entry 99 { action deny; } }` attached via `neighbor-group TOR policy out`. **Difference from FRR:** zebra-rs prepends the local AS (`ebgp_egress_aspath`, `route.rs:17610` in `route_update_ipv4`) **before** it runs the outbound policy (`route_apply_policy_out`). An FRR outbound route-map sees the path before the prepend. A literal `^$` would therefore match nothing and the TOR would get **no routes**. The equivalent is `^<machine-ASN>$` (e.g. `^4200003073$`), which the template can render from `.ASN` | ⚠ **workaround, verify in lab** (was ❌) |
+| `route-map local-in` / `set weight 32768` (locally announced service IPs from LOCAL beat the same prefix from the TOR) | `policy local-in { entry 10 { set { weight 32768; } action permit; } }` attached via `neighbor-group LOCAL policy in`. Dynamic neighbors inherit the policy of the group their listen-range names. `set local-preference`, `set community … additive`, `match weight` also exist | ✅ (was ❌; check path selection in the lab) |
+| `address-family ipv6 unicast` / `neighbor TOR activate` | per-neighbor `afi-safi … enabled` | ✅ |
+
+### Gaps in operations and integration
+- **No offline validation.** There is no `--dryrun`. os-installer validates with `Validate: true` (`frr.go:193-201`), and `validate.sh`/`validate_os.sh`/`Dockerfile.validate` depend on `vtysh`. The options are to start the daemon in a throwaway netns and `commit`, or to rely on golden-file tests only.
+- **Packaging**: zebra-rs ships `.deb` packages for Ubuntu 22.04/24.04/26.04 only. There is **no Debian 13**, and metal-stack builds Debian images. The package would have to come from metal-images or a custom build.
+- **Reload**: the unit (`packaging/systemd/zebra-rs.service`) has no `ExecReload`. Today `frr.go:166-170` does a dbus Reload. Applying config needs `vtyctl apply <doc>`, or a restart, which drops BGP sessions.
+- **Config**: `/etc/zebra-rs/zebra-rs.conf`, brace/JSON/YAML format. If a startup config contains an invalid item, zebra-rs only logs a warning and starts anyway, so errors are silent.
+- `pkg/services/tailscale/tailscaled.service.tpl:4-5` has a hard `After=/Wants=frr.service`.
+- **Maturity**: the unnumbered and ECMP features date from 2026-08, there are many breaking upgrade notes from Oct–Dec 2026, and the project has about 80 stars. License AGPL-3.0 needs a check before shipping it in images.
+- Anything else on a machine that talks to FRR (metal-core does not; but customer CNIs such as Cilium/MetalLB peer via `LOCAL`) keeps working only if the LOCAL dynamic iBGP behaves the same way.
+
+## Re-check v26.12.3 (2026-12-15)
+
+Two releases since the first research: 26.12.2 (2026-12-06) and 26.12.3 (2026-12-10).
+
+### Correction: the policy language was there all along
+The first research only read `ietf-routing-policy@2021-10-11.yang` (RFC 9067). zebra-rs has its **own FRR-like policy language** in `zebra-rs/yang/config.yang`, documented in book chapters `book/src/ch-05-0*-policy*.md`. It has:
+- `list policy { entry N { match {…} set {…} action permit|deny|next; } }`
+- `as-path-set` (regex), `prefix-set` (`le`/`ge`/`eq`), `community-set`, `ext-community-set`, `large-community-set`
+- match: `prefix-set`, `as-path`, `community`, `med`, `local-preference`, `weight`, `as-path-len`, `origin`, `tag`, `rpki`, `aspa`, `evpn`
+- set: `local-preference`, `med`, `weight`, `next-hop`, `origin`, `tag`, `community/ext-community/large-community` (`additive`/`delete`), `as-path-prepend`
+- Policies attach via `policy { in; out; }` on neighbors and neighbor-groups. Interface-neighbors and dynamic neighbors inherit them from their group.
+
+So two of the three machine blockers were wrong conclusions from incomplete research, not missing features.
+
+### Machine gap status
+
+| Gap | 26.12.1 status | v26.12.3 status |
+|---|---|---|
+| `only-self-out` (AS-path `^$`) | ❌ blocker | ⚠ **possible with a different regex**: the outbound policy sees the path *after* the local-AS prepend (`route.rs:17610` before `route_apply_policy_out`), so render `^<ASN>$` instead of `^$`. This comes from reading the code; prove it in the lab (TOR receives own and LOCAL routes, but no routes learned from the other TOR) |
+| `set weight 32768` on LOCAL | ❌ blocker | ✅ `set weight` exists, inherited by dynamic neighbors |
+| `redistribute kernel` (default VRF) | ❌ gap | ❌ **still open** |
+| Offline validation | ❌ | ❌ still none. `vtyctl` has `apply/clear/show/watch/vtysh/mcp/config-db` and no check/dry-run; `apply` needs a running daemon |
+| Debian 13 package | ❌ | ❌ still Ubuntu 22.04/24.04/26.04 only (`.github/workflows/release.yaml`) |
+| RA interval knob | ⚠ | ⚠ unchanged, only `send-advertisements` |
+| Keepalive knob | ✅ (derived) | unchanged |
+| `remote-as internal` on a group | ⚠ numeric only | unchanged |
+
+### New in 26.12.2 / 26.12.3 that matters for machines
+- **Redistribute policies are now applied (26.12.3).** Before, `redistribute <src> policy <name>` was stored but never evaluated. An unresolved policy name now denies every route of that redistribute row. Redistributed routes get weight 32768, like in FRR.
+- **VRF device ownership (26.12.3), new risk.** "Every VRF device in zebra-rs's network namespace is its own":
+  - A VRF device the configuration does not name is **deleted by the leftover sweep 120 s after start**, even if a person or another program created it.
+  - A named one is removed when the daemon stops.
+  - Only `--feature sonic` turns this off.
+  - Machines have no VRFs from os-installer, but a customer workload that creates VRF devices in the host namespace would lose them. Accept that or ask upstream for an opt-out. This matters even more for firewalls, whose VRFs come from systemd-networkd (see Firewall findings).
+- **Host-wide sysctl (26.12.2).** zebra-rs sets `net.ipv4.udp_l3mdev_accept=1` (and `tcp_l3mdev_accept`) at startup. It is harmless on a VRF-less machine but changes host behaviour.
+- **BGP stability fixes:** a 240 s OpenSent hold timer (good for the open `0.0.0.0/0` listen-range), collision handling, and next-hop/BFD interface selection.
+- **SIGTERM shuts down in order (26.12.3).** `systemctl stop` now removes the routes zebra-rs installed. Before, they were left behind. A restart therefore briefly removes BGP routes, the same as FRR.
+- No new upgrade note affects the machine constructs in the mapping table. The next releases may still break config syntax (26.12.2 renamed DHCP keys without an alias), so pin the version.
+
+### Draft machine config for the lab (v26.12.3 syntax, unverified)
+```
+interface lan0 { ipv6 { router-advertisements { send-advertisements true; } } }
+interface lan1 { ipv6 { router-advertisements { send-advertisements true; } } }
+as-path-set SELF { members "^4200003073$"; }   # NOT ^$ — see above
+policy only-self-out {
+  entry 10 { match { as-path SELF; } action permit; }
+  entry 99 { action deny; }
+}
+policy local-in { entry 10 { set { weight 32768; } action permit; } }
+router bgp {
+  global { as 4200003073; router-id 10.0.17.2; }
+  neighbor-group TOR {
+    policy { out only-self-out; }
+    afi-safi ipv4 { enabled true; }
+    afi-safi ipv6 { enabled true; }
+  }
+  interface-neighbor lan0 { remote-as external; neighbor-group TOR; timers { hold-time 8; } }
+  interface-neighbor lan1 { remote-as external; neighbor-group TOR; timers { hold-time 8; } }
+  neighbor-group LOCAL { remote-as 4200003073; policy { in local-in; } }
+  dynamic-neighbors { listen-limit 1000; listen-range 0.0.0.0/0 { neighbor-group LOCAL; } }
+  afi-safi ipv4 {
+    maximum-paths 64;
+    bestpath { as-path { multipath-relax true; } }
+    redistribute { connected; }        # redistribute kernel: not available
+  }
+  afi-safi ipv6 {
+    maximum-paths 64;
+    bestpath { as-path { multipath-relax true; } }
+    redistribute { connected; }
+  }
+}
+```
+The paths `global/as`, `global/router-id`, `neighbor-group/{remote-as,policy,afi-safi}`, `interface-neighbor/{remote-as,neighbor-group,timers}` and `dynamic-neighbors/{listen-limit,listen-range}` were checked against `docs/schema-paths.txt` of v26.12.3. The exact brace rendering and value syntax were not; check them with `vty` (tab completion) or `vtyctl apply` on a lab box.
+
+## Firewall findings (`pkg/frr/test/frr.conf.firewall`)
+
+The firewall template (`pkg/frr/frr.firewall.tpl`) is an EVPN/VXLAN VTEP. It has one default BGP instance towards the fabric and one BGP instance per tenant VRF. It also leaks routes between local VRFs, filtered by prefix-lists. The kernel devices (VRF, VXLAN, bridge, SVI) come from systemd-networkd (`pkg/interfaces/templates/`). Route-leak rules are computed in `pkg/frr/routemap.go`.
+
+Extra sources for this section:
+- `zebra-bgp-vrf.yang`, `zebra-bgp-evpn.yang`, `zebra-bgp-redistribute.yang`, `zebra-bgp-enforce-first-as.yang`
+- `ietf-routing-policy@2021-10-11.yang`
+- `docs/evpn-kernel-integration.md`, `CHANGELOG.yaml`
+
+> **Note (2026-12-15):** the policy rows below assumed RFC 9067 was the only policy language. zebra-rs also has its own FRR-like policy language (see **Re-check v26.12.3**). So `prefix-set` with `le`, `set community … additive`, `match community`/`ext-community` and AS-path regex **do exist**. `match source-vrf`, `import vrf` with a route-map, and NO_EXPORT handling are still unverified or missing. New in 26.12.3: zebra-rs claims every VRF device in its namespace. The systemd-networkd VRFs must be named in its config, and it removes them when it stops. Re-check the firewall section before relying on it.
+
+### Construct mapping
+
+| FRR construct (frr.conf.firewall) | zebra-rs equivalent | Status |
+|---|---|---|
+| `vrf vrfX` / `vni X` | Top-level `vrf X` plus `router bgp vrf X evpn l3vni X`. zebra-rs **adopts existing** kernel VRF/bridge/VXLAN devices, whatever tool created them (`evpn-kernel-integration.md`), so the systemd-networkd devices can stay as they are (UDP 4789 required, already in use) | ✅ (whether zebra-rs creates the VRF device itself on commit is unverified) |
+| router MAC (FRR derives it from the SVI) | `router bgp vrf X evpn router-mac`. Defaults to the VRF master device MAC | ✅ |
+| `encapsulation` (implicit VXLAN in FRR) | `router bgp vrf X encapsulation vxlan`. **Default is `mpls`**, so it must be set | ⚠ manual |
+| `neighbor FABRIC … interface` + `address-family l2vpn evpn` / `neighbor FABRIC activate` | Unnumbered `interface-neighbor` has only `remote-as`, `neighbor-group` and `timers`. EVPN `afi-safi` exists on `neighbor-group`, but nothing documents or tests whether an interface-neighbor inherits it. The doc example only shows numbered EVPN peers | ❓ **critical to verify** |
+| `advertise-all-vni` | `afi-safi evpn advertise-all-vni true`. Auto RD `<router-id>:<VNI>` and RT `<AS>:<VNI>`, the same scheme as FRR | ✅ |
+| `router bgp ASN vrf X` + `bgp router-id` | `router bgp vrf X { router-id …; }` | ✅ |
+| `bgp bestpath as-path multipath-relax` (per VRF) | Not available per VRF. The multipath module only augments the global `afi-safi` | ❌ gap (only matters with ECMP inside a tenant VRF; normally Type-5 from several VTEPs) |
+| `redistribute connected` (per VRF, v4+v6) | `router bgp vrf X afi-safi ipv4\|ipv6 redistribute connected` | ✅ |
+| `advertise ipv4 unicast` / `advertise ipv6 unicast` (Type-5) | `router bgp vrf X evpn advertise-ipv4 true` / `advertise-ipv6 true`. **Requires an explicit `rd`.** Type-5 RTs are set via `vrf X ipv4\|ipv6 route-target import\|export`; no auto-derivation documented. The template must render RD/RT explicitly (e.g. `<router-id>:<vni>` / `<asn>:<vni>`) so they match what the FRR/SONiC leaves expect | ⚠ manual, interop risk |
+| Type-5 install into kernel | `afi-safi evpn kernel-route-exchange true`. Installs through the L3-VNI bridge with the remote VTEP as gateway and RMAC FDB/neighbor entries | ✅ (must be enabled) |
+| `redistribute connected route-map LOOPBACKS` (`match interface lo`) | `redistribute connected { policy LOOPBACKS; }` + ietf `match-interface lo`. The YANG says policy hooks "land in a follow-up"; the changelog (26.7.1) claims route-map filtering on redistribute. Not checked whether the interface match is enforced | ❓ verify. If it doesn't work, the firewall would announce **all** connected underlay/lan routes to the fabric |
+| `neighbor FABRIC route-map only-self-out out` (`as-path ^$`) | Same as the machine section: not in RFC 9067; the 26.7.2 regex has no documented syntax | ❌/❓ blocker until verified |
+| `import vrf vrfY` (local leak between VRFs on one box) | **No `import vrf` construct.** The only way is RT-based import/export through the VPN RIB (26.7.1, "per-VRF RT-based import"; 26.10.1, "export-RT change re-runs the local leak"). A leak would need extra export/import RTs per VRF pair, and those RTs would also leave the box via EVPN unless filtered | ❌ **blocker** (needs a redesign of the leak model) |
+| `import vrf route-map vrfX-import-map` | No import policy on VRF import found | ❌ **blocker** |
+| `match source-vrf vrfY` | Not in the RFC 9067 conditions. A per-source-VRF RT could stand in for it (match extended community), but extcommunity matching was not found in the schema | ❌ **blocker** |
+| `ip/ipv6 prefix-list … seq N permit\|deny P le 32` | ietf `prefix-set` with `mask-length-lower/upper` (`le 32` → upper bound 32), separate IPv4/IPv6 modes. Order and deny via `ordered-by user` statements with `accept-route`/`reject-route`. The deny-before-permit entry (e.g. `deny 185.1.2.3/32` before `permit 185.1.2.0/24`) has to become separate policy statements, not one prefix-set | ⚠ restructure `routemap.go` output |
+| `set community additive no-export` (private primary routes leaked into external VRFs must not leave the firewall) | Not in the RFC 9067 actions. Changelog: route-map `set` for extended/large communities only (26.7.2). That NO_EXPORT is honoured towards eBGP is documented only for flowspec | ❌ **blocker** (security relevant: without it private tenant prefixes would leak to the internet/MPLS upstream) |
+| `no bgp enforce-first-as` (FRR ≥ 10, `frr.go` version switch) | `enforce-first-as` is opt-in (a presence container per neighbor/group), so the default already behaves like `no bgp enforce-first-as`. The FRR version detection (`frr_version.go`) is not needed | ✅ |
+| `line vty`, `log syslog`, `debug bgp …` | n/a / journald / `tracing` | ✅ (different) |
+
+### Firewall verdict
+**Not feasible today.**
+- The EVPN building blocks are there: L3VNI, Type-5, adoption of existing devices, `advertise-all-vni`, kernel route exchange.
+- The tenant isolation and route-leak model that `routemap.go` builds is not:
+  - `import vrf` with a route-map
+  - `match source-vrf`
+  - `set community no-export`
+  - a working AS-path `^$` filter
+- Expressing the leak model with RT import/export would mean a redesign of `routemap.go`. That redesign needs:
+  - a per-VRF-pair RT scheme
+  - policies on VPN import that filter by prefix and by RT (extcommunity match, not found)
+  - a guarantee that leak-only RTs are not exported to the fabric
+- EVPN over **unnumbered** fabric sessions is undocumented and needs proving before anything else.
+- Firewall EVPN interop has only been tested against Arista cEOS and zebra-rs↔zebra-rs. SONiC/FRR leaves have not been tested, and FRR EVPN multihoming interop is only planned.
+
+Firewall gaps to raise upstream:
+- `import vrf` + import policy (or a VPN-import policy with extcommunity match)
+- `match source-vrf`
+- `set community [additive] no-export`, and NO_EXPORT honoured on eBGP export
+- AS-path regex in route policy
+- per-VRF `multipath-relax`/`maximum-paths`
+- EVPN `afi-safi` on `interface-neighbor`
+- auto RD/RT for Type-5
+
+Lab checks if this is pursued (after the machine spike):
+1. EVPN session over unnumbered lan0/lan1 towards the SONiC mini-lab leaves. Type-5 for a tenant VRF in both directions; kernel routes in the VRF table via the L3-VNI bridge.
+2. `redistribute connected` + `match-interface lo` announces only the loopback.
+3. A prototype leak between two local VRFs using RTs, with prefix filtering. Check that private prefixes are not announced via the external VRF.
+
+## Verdict
+For machines (as of v26.12.3) it is **close, but not a drop-in replacement**:
+- **Resolved:** the AS-path filter and `set weight` exist in zebra-rs's own policy language. The first research missed it.
+- **Workaround needed:** `only-self-out` must match `^<ASN>$` instead of `^$`, because the outbound policy runs after the local-AS prepend. This comes from reading the code and needs a lab test.
+- **Remaining gap:** no `redistribute kernel` in the default VRF.
+- **Remaining ops gaps:** no Debian 13 package, no offline validation, no reload hook.
+- **New risk:** zebra-rs deletes VRF devices it doesn't own.
+
+For firewalls it is **not feasible today**. The EVPN/VXLAN basics exist, but local VRF route leaking with filtering (`import vrf` + route-map, `match source-vrf`) does not exist. Setting `no-export` is possible since the policy-language correction, but whether NO_EXPORT is honoured towards eBGP is unverified. That is the core of tenant isolation. See **Firewall findings**.
+
+## Plan
+### Phase 0: spike in the lab (no os-installer code)
+1. Build a containerlab or mini-lab setup: 2 TORs (SONiC/FRR, as in metal-stack mini-lab) plus a machine VM running Ubuntu 24.04 with the zebra-rs `.deb`.
+2. Write `/etc/zebra-rs/zebra-rs.conf` by hand from the mapping table and check:
+   - unnumbered sessions on lan0/lan1
+   - IPv4 over IPv6 next-hop
+   - ECMP route in the kernel (`ip route`)
+   - hold-time 8
+   - BFD not needed
+3. Test the open points (start from the draft config in **Re-check v26.12.3**):
+   - `only-self-out` with `^<ASN>$`: the TOR gets connected and LOCAL-learned routes, but none of the routes learned from the other TOR (no transit). Also confirm that `^$` matches nothing, to prove the prepend order.
+   - A MetalLB/GoBGP peer on the LOCAL listen range comes up via iBGP, and its route wins against the same prefix from a TOR (`set weight 32768`).
+   - `redistribute kernel`: find out which kernel routes metal-stack machines actually need announced. If they are few and known, `redistribute static` with zebra-rs static routes may be enough. Otherwise ask upstream.
+   - VRF sweep: confirm that a VRF device not in the config disappears after 120 s, and decide whether that is acceptable on machines.
+4. Open upstream issues/PRs for: global `redistribute kernel`, an opt-out from the VRF sweep without `--feature sonic`, RA interval, an offline config check, and a Debian 13 package. Also ask upstream to document (or make configurable) that outbound policies see the prepended AS_PATH, which is FRR-incompatible.
+
+### Phase 1: os-installer support (only once Phase 0 is green)
+- New package `pkg/zebrars/` that mirrors `pkg/frr/`. Reuse:
+  - `renderer.New/Render` (`pkg/template-renderer/renderer.go`)
+  - the `routerID()` logic (`frr.go:178-190`)
+  - `network.PrivatePrimaryNetwork()`
+- New template `zebrars.machine.tpl`, rendered to `/etc/zebra-rs/zebra-rs.conf`.
+- Validator: no-op for now, or a netns-based check if upstream adds `--check`.
+- The template renders `as-path-set SELF` from `.ASN` (`^<ASN>$`), not as the literal `^$` the FRR template uses.
+- Reload: run `vtyctl apply` instead of the dbus reload.
+- `pkg/installer/os/common/configure_network.go`: pick the daemon by `exec.LookPath("zebra-rs")`, or add an explicit install.yaml field; FRR stays the default.
+- Make `tailscaled.service.tpl` depend on whichever routing daemon is in use.
+- Tests: golden file `pkg/zebrars/test/zebra-rs.conf.machine`, using the same table-driven pattern as `frr_test.go:357-440`.
+- metal-images, outside this repo: an image variant that installs zebra-rs instead of FRR.
+
+## Verification
+- Phase 0: in the lab, `vty` `show bgp summary`, `ip route show` (ECMP legs via lan0/lan1), a no-transit check on the TOR RIB, and a LOCAL peer route preference test.
+- Phase 1: `go test ./pkg/zebrars/...` against the golden file; extend `make validate` once a validator exists; mini-lab end-to-end machine provisioning with the zebra-rs image.
