@@ -3,6 +3,7 @@
 > Status: evaluation / not started.
 > - First research: 2026-12-03 against zebra-rs 26.12.1.
 > - Machine section re-checked: 2026-12-15 against **v26.12.3** (tag `v26.12.3`, commit `69eda4c`), by reading the source (`zebra-rs/yang/config.yang`, `zebra-rs/src/bgp/route.rs`, `vtyctl/src/main.rs`). See **Re-check v26.12.3**.
+> - Machine section re-checked again: 2026-12-22 against **v26.12.4** (tag `v26.12.4`, commit `916c1d1`). See **Re-check v26.12.4**.
 > - Re-check the zebra-rs gaps before implementing; the project moves fast.
 
 ## Context
@@ -27,9 +28,9 @@ Research sources: the zebra-rs YANG modules (`zebra-rs/yang/*.yang`), `docs/sche
 | `bestpath as-path multipath-relax` | `afi-safi <af> { maximum-paths 64; bestpath { as-path { multipath-relax true; } } }` | ✅ (ECMP via RTA_MULTIPATH, 26.8.4) |
 | `bgp listen range 0.0.0.0/0 peer-group LOCAL`, `remote-as internal` | `dynamic-neighbors { listen-limit N; listen-range 0.0.0.0/0 { neighbor-group LOCAL; } }`. The group needs a **numeric** remote-as (the machine ASN, which we have). iBGP accepted by the schema. Since 26.12.2 a silent connection gets NOTIFICATION after 240 s in OpenSent, so it no longer holds a `listen-limit` slot forever | ⚠ verify iBGP and raise listen-limit |
 | `redistribute connected` | `afi-safi/redistribute/connected` | ✅ |
-| **`redistribute kernel`** (global VRF) | Still only under `router bgp vrf … afi-safi ipv4\|ipv6 redistribute kernel` in v26.12.3. Global `redistribute` accepts `connected`, `static`, `isis`, `ospf` (`zebra-bgp-redistribute.yang`). `redistribute static` is **not** a substitute; see **`redistribute static` vs FRR `redistribute kernel`**. The `kernel-route-exchange` leaf belongs to EVPN (`zebra-bgp-evpn.yang`, Type-5 install), so it is not a replacement either | ❌ **gap** (still open, but small upstream change) |
+| **`redistribute kernel`** (global VRF) | Still only under `router bgp vrf … afi-safi ipv4\|ipv6 redistribute kernel` in v26.12.3 and v26.12.4. Global `redistribute` accepts `connected`, `static`, `isis`, `ospf` (`zebra-bgp-redistribute.yang`). `redistribute static` is **not** a substitute; see **`redistribute static` vs FRR `redistribute kernel`**. The `kernel-route-exchange` leaf belongs to EVPN (`zebra-bgp-evpn.yang`, Type-5 install), so it is not a replacement either | ❌ **gap** (still open, but small upstream change) |
 | `bgp as-path access-list SELF permit ^$` | `as-path-set SELF { members "…"; }`, FRR-compatible regex including `_` (`config.yang`, `list as-path-set`) | ✅ syntax, see next row for semantics |
-| `route-map only-self-out` (no transit through the machine) | `policy only-self-out { entry 10 { match { as-path SELF; } action permit; } entry 99 { action deny; } }` attached via `neighbor-group TOR policy out`. **Difference from FRR:** zebra-rs prepends the local AS (`ebgp_egress_aspath`, `route.rs:17610` in `route_update_ipv4`) **before** it runs the outbound policy (`route_apply_policy_out`). An FRR outbound route-map sees the path before the prepend. A literal `^$` would therefore match nothing and the TOR would get **no routes**. The equivalent is `^<machine-ASN>$` (e.g. `^4200003073$`), which the template can render from `.ASN` | ⚠ **workaround, verify in lab** (was ❌) |
+| `route-map only-self-out` (no transit through the machine) | `policy only-self-out { entry 10 { match { as-path SELF; } action permit; } entry 99 { action deny; } }` attached via `neighbor-group TOR policy out`. **Difference from FRR:** zebra-rs prepends the local AS (`ebgp_egress_aspath`, `route.rs:17610` in `route_update_ipv4` in v26.12.3; `route.rs:17981` in v26.12.4, unchanged) **before** it runs the outbound policy (`route_apply_policy_out`). An FRR outbound route-map sees the path before the prepend. A literal `^$` would therefore match nothing and the TOR would get **no routes**. The equivalent is `^<machine-ASN>$` (e.g. `^4200003073$`), which the template can render from `.ASN` | ⚠ **workaround, verify in lab** (was ❌) |
 | `route-map local-in` / `set weight 32768` (locally announced service IPs from LOCAL beat the same prefix from the TOR) | `policy local-in { entry 10 { set { weight 32768; } action permit; } }` attached via `neighbor-group LOCAL policy in`. Dynamic neighbors inherit the policy of the group their listen-range names. `set local-preference`, `set community … additive`, `match weight` also exist | ✅ (was ❌; check path selection in the lab) |
 | `address-family ipv6 unicast` / `neighbor TOR activate` | per-neighbor `afi-safi … enabled` | ✅ |
 
@@ -101,7 +102,37 @@ What this means for us:
 - **SIGTERM shuts down in order (26.12.3).** `systemctl stop` now removes the routes zebra-rs installed. Before, they were left behind. A restart therefore briefly removes BGP routes, the same as FRR.
 - No new upgrade note affects the machine constructs in the mapping table. The next releases may still break config syntax (26.12.2 renamed DHCP keys without an alias), so pin the version.
 
-### Draft machine config for the lab (v26.12.3 syntax, unverified)
+## Re-check v26.12.4 (2026-12-22)
+
+One release since the last check: 26.12.4 (2026-12-21). Checked by reading the source at tag `v26.12.4` and its `CHANGELOG.yaml` entry.
+
+### Machine gap status: unchanged
+
+| Gap | v26.12.3 | v26.12.4 | Evidence |
+|---|---|---|---|
+| `redistribute kernel` (default VRF) | ❌ | ❌ **still open** | `docs/schema-paths.txt`: global `afi-safi/redistribute` still only has `connected`, `isis`, `ospf`, `static`; no `container kernel` in `zebra-bgp-redistribute.yang` |
+| `only-self-out` needs `^<ASN>$` | ⚠ | ⚠ **unchanged** | `route_update_ipv4` still calls `ebgp_egress_aspath` (`route.rs:17981`) before `compute_advertise_outcome` runs `route_apply_policy_out` (`route.rs:6518`). `match_as_path_set` is unchanged |
+| `set weight` / `as-path-set` | ✅ | ✅ | `config.yang` `list as-path-set`, `set weight` |
+| Offline validation | ❌ | ❌ | `vtyctl` gained `monitor`, but there is still no check/dry-run subcommand |
+| Debian 13 package | ❌ | ❌ | `release.yaml`: Ubuntu 22.04/24.04/26.04 only |
+| Reload hook | ❌ | ❌ | `packaging/systemd/zebra-rs.service`: still no `ExecReload` |
+| RA interval knob | ⚠ | ⚠ | `zebra-ipv6-router-advertisements.yang`: only `send-advertisements` |
+| `remote-as internal` on a group | ⚠ | ⚠ | `neighbor-group/remote-as` is still `inet:as-number` |
+| VRF device sweep | ⚠ new risk | ⚠ unchanged | no changelog entry; no opt-out apart from `--feature sonic` |
+| `udp_l3mdev_accept=1` | ⚠ | ⚠ | `src/fib/netlink/sysctl.rs:37` |
+
+All config paths the draft config uses still exist in `docs/schema-paths.txt` of v26.12.4.
+
+### New in 26.12.4 that matters for machines
+- **Best path now compares IGP cost (upgrade note).** The order is: eBGP over iBGP, then lower IGP cost to the next hop, then the shorter CLUSTER_LIST, then the lower neighbor address. Before, the configuration order decided. **Multipath now needs an equal IGP cost** (test `multipath_needs_the_same_igp_cost`, `route.rs:40501`). The two TOR paths use connected link-local next hops on lan0/lan1, which should resolve at equal cost. If they don't, a machine silently loses ECMP and installs one leg, so this is a lab check.
+- **`afi-safi <af> redistribute <source> multipath` removed (upgrade note).** A saved config with it no longer parses. The draft config doesn't use it, and the template must not render it.
+- **RIB: gateways after a link flap.** A BGP gateway is now resolved through the preferred route, and the kernel nexthop object moves back to its own link after a flap. Before, routes stayed on the link used during the outage. This is directly relevant to the dual-homed lan0/lan1 setup, and good news.
+- **Next-hop tracking follows a next hop that an inbound policy sets.** The machine policies don't set one, so this doesn't affect us.
+- **UPDATE errors are answered with a NOTIFICATION and logged**, instead of the connection being dropped silently. This helps debugging against the TORs.
+- **`vtyctl monitor` / `monitor bgp …`**: a live event and trace stream, filterable and with JSON output. It is a practical replacement for the `debug bgp updates|nht|update-groups|zebra` lines of the FRR template, without changing the config.
+- SRv6 transposition, VPNv4 extended next hop (RFC 8950 for VPNv4 is not negotiated on unnumbered neighbors), SNMP/AgentX and the IS-IS fixes don't affect the machine config (plain IPv4/IPv6 unicast, no VPN).
+
+### Draft machine config for the lab (v26.12.3 syntax, unverified; still valid for v26.12.4)
 ```
 interface lan0 { ipv6 { router-advertisements { send-advertisements true; } } }
 interface lan1 { ipv6 { router-advertisements { send-advertisements true; } } }
@@ -201,7 +232,7 @@ Lab checks if this is pursued (after the machine spike):
 3. A prototype leak between two local VRFs using RTs, with prefix filtering. Check that private prefixes are not announced via the external VRF.
 
 ## Verdict
-For machines (as of v26.12.3) it is **close, but not a drop-in replacement**:
+For machines (as of v26.12.4, unchanged since v26.12.3) it is **close, but not a drop-in replacement**:
 - **Resolved:** the AS-path filter and `set weight` exist in zebra-rs's own policy language. The first research missed it.
 - **Workaround needed:** `only-self-out` must match `^<ASN>$` instead of `^$`, because the outbound policy runs after the local-AS prepend. This comes from reading the code and needs a lab test.
 - **Remaining gap:** no `redistribute kernel` in the default VRF.
@@ -216,7 +247,8 @@ For firewalls it is **not feasible today**. The EVPN/VXLAN basics exist, but loc
 2. Write `/etc/zebra-rs/zebra-rs.conf` by hand from the mapping table and check:
    - unnumbered sessions on lan0/lan1
    - IPv4 over IPv6 next-hop
-   - ECMP route in the kernel (`ip route`)
+   - ECMP route in the kernel (`ip route`), with **both** legs present. Since v26.12.4, multipath requires equal IGP cost to the next hop. Check `show bgp <prefix>` (`IGP metric`, and the reason the best path won)
+   - after a link flap on lan0, routes return to both legs (26.12.4 RIB fix)
    - hold-time 8
    - BFD not needed
 3. Test the open points (start from the draft config in **Re-check v26.12.3**):
