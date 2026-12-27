@@ -1,5 +1,6 @@
 {{- $ASN := .ASN -}}
 {{- $RouterId := .RouterID -}}
+{{- $DistanceMap := .DistanceRouteMap.Name -}}
 # {{ .Comment }}
 frr version {{ .FRRVersion }}
 frr defaults datacenter
@@ -28,6 +29,7 @@ interface lan1
 router bgp {{ .ASN }}
  bgp router-id {{ .RouterID }}
  bgp bestpath as-path multipath-relax
+ bgp route-map delay-timer 1
  neighbor FABRIC peer-group
  neighbor FABRIC remote-as external
  neighbor FABRIC timers 2 8
@@ -75,8 +77,8 @@ router bgp {{ $ASN }} vrf vrf{{ .ID }}
  exit-address-family
  !
  address-family l2vpn evpn
-  advertise ipv4 unicast
-  advertise ipv6 unicast
+  advertise ipv4 unicast route-map {{ $DistanceMap }}
+  advertise ipv6 unicast route-map {{ $DistanceMap }}
  exit-address-family
 !
 {{- end }}
@@ -98,6 +100,11 @@ route-map only-self-out deny 20
 !
 route-map LOOPBACKS permit 10
  match interface lo
+!
+route-map {{ .DistanceRouteMap.Name }} {{ .DistanceRouteMap.Policy }} {{ .DistanceRouteMap.Order }}
+{{- range .DistanceRouteMap.Entries }}
+ {{ . }}
+{{- end }}
 !
 bgp as-path access-list SELF permit ^$
 !

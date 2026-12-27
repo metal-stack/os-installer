@@ -28,6 +28,7 @@ interface lan1
 router bgp 4200003073
  bgp router-id 10.1.0.1
  bgp bestpath as-path multipath-relax
+ bgp route-map delay-timer 1
  neighbor FABRIC peer-group
  neighbor FABRIC remote-as external
  neighbor FABRIC timers 2 8
@@ -67,8 +68,8 @@ router bgp 4200003073 vrf vrf3982
  exit-address-family
  !
  address-family l2vpn evpn
-  advertise ipv4 unicast
-  advertise ipv6 unicast
+  advertise ipv4 unicast route-map FIREWALL-DISTANCE
+  advertise ipv6 unicast route-map FIREWALL-DISTANCE
  exit-address-family
 !
 router bgp 4200003073 vrf vrf104009
@@ -88,8 +89,8 @@ router bgp 4200003073 vrf vrf104009
  exit-address-family
  !
  address-family l2vpn evpn
-  advertise ipv4 unicast
-  advertise ipv6 unicast
+  advertise ipv4 unicast route-map FIREWALL-DISTANCE
+  advertise ipv6 unicast route-map FIREWALL-DISTANCE
  exit-address-family
 !
 ip prefix-list vrf3982-import-from-vrf104009 permit 0.0.0.0/0
@@ -119,6 +120,8 @@ route-map only-self-out deny 20
 !
 route-map LOOPBACKS permit 10
  match interface lo
+!
+route-map FIREWALL-DISTANCE permit 10
 !
 bgp as-path access-list SELF permit ^$
 !

@@ -23,6 +23,14 @@ const (
 	serviceName = "frr.service"
 
 	frrConfigPath = "/etc/frr/frr.conf"
+	// frrBootConfigPath holds the configuration that replaces frrConfigPath whenever the frr service gets started.
+	// see WriteBootDropIn
+	frrBootConfigPath = "/etc/frr/frr.conf.boot"
+
+	// ShortestDistance is the distance of a firewall that attracts the traffic.
+	ShortestDistance uint8 = 0
+	// LongestDistance is the longest distance that a firewall can have.
+	LongestDistance uint8 = 8
 
 	// defaultFrrVersion holds a string that is used in the frr.conf to define the FRR version.
 	defaultFrrVersion = "8.5"
@@ -51,7 +59,15 @@ type (
 
 		FRRVersion *semver.Version
 
-		fs afero.Fs
+		// Distance extends the AS path of all routes that a firewall announces from its VRFs by the given amount of ASNs.
+		// The longer the distance, the less a firewall attracts traffic. It has no effect on machines.
+		Distance uint8
+		// WriteBootConfig additionally writes a configuration with the longest distance, which is used when the frr service starts.
+		// This prevents that a firewall attracts traffic after a reboot before it has got its distance and rules.
+		// Only set this if there is a controller, which configures the actual distance afterwards.
+		WriteBootConfig bool
+
+		Fs afero.Fs
 	}
 
 	// frrData contains attributes to hold FRR configuration of all kind of bare metal servers.
@@ -62,6 +78,8 @@ type (
 		Hostname   string
 		RouterID   string
 		VRFs       []vrf
+
+		DistanceRouteMap routeMap
 	}
 
 	// vrf represents data required to render vrf information into frr.conf.
@@ -102,6 +120,11 @@ type (
 // Renders renders frr configuration according to the given input data and reloads the service if necessary
 func Render(ctx context.Context, cfg *Config) (changed bool, err error) {
 	cfg.Log.Debug("render frr configuration")
+
+	if cfg.Distance > LongestDistance {
+		return false, fmt.Errorf("distance %d exceeds the longest distance %d", cfg.Distance, LongestDistance)
+	}
+
 	var (
 		data     any
 		template string
@@ -137,15 +160,41 @@ func Render(ctx context.Context, cfg *Config) (changed bool, err error) {
 			ASN:        int64(net.Asn),
 			RouterID:   routerID(net),
 			VRFs:       vrfs,
+
+			DistanceRouteMap: distanceRouteMap(int64(net.Asn), cfg.Distance),
 		}
 		template = firewallTemplateString
+
+		if cfg.WriteBootConfig {
+			bootData := data.(frrData)
+			bootData.DistanceRouteMap = distanceRouteMap(int64(net.Asn), LongestDistance)
+
+			if _, err := renderFile(ctx, cfg, template, bootData, frrBootConfigPath); err != nil {
+				return false, fmt.Errorf("unable to render frr boot configuration: %w", err)
+			}
+		}
 	}
 
+	changed, err = renderFile(ctx, cfg, template, data, frrConfigPath)
+	if err != nil {
+		return changed, err
+	}
+
+	if cfg.Reload && changed {
+		if err := systemd_renderer.Reload(ctx, cfg.Log, serviceName); err != nil {
+			return changed, err
+		}
+	}
+
+	return
+}
+
+func renderFile(ctx context.Context, cfg *Config, template string, data any, dest string) (bool, error) {
 	r, err := renderer.New(&renderer.Config{
 		Log:            cfg.Log,
 		TemplateString: template,
 		Data:           data,
-		Fs:             cfg.fs,
+		Fs:             cfg.Fs,
 		Validate: func(path string) error {
 			if !cfg.Validate {
 				return nil
@@ -158,18 +207,7 @@ func Render(ctx context.Context, cfg *Config) (changed bool, err error) {
 		return false, err
 	}
 
-	changed, err = r.Render(ctx, frrConfigPath)
-	if err != nil {
-		return changed, err
-	}
-
-	if cfg.Reload && changed {
-		if err := systemd_renderer.Reload(ctx, cfg.Log, serviceName); err != nil {
-			return changed, err
-		}
-	}
-
-	return
+	return r.Render(ctx, dest)
 }
 
 // routerID will calculate the bgp router-id which must only be specified in the ipv6 range.
