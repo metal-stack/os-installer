@@ -53,7 +53,9 @@ type (
 	Config struct {
 		Log      *slog.Logger
 		Reload   bool
-		Validate bool
+		// ForceReload also reloads if the configuration has not changed, e.g. because the previous reload has failed.
+		ForceReload bool
+		Validate    bool
 
 		Network *network.Network
 
@@ -180,7 +182,7 @@ func Render(ctx context.Context, cfg *Config) (changed bool, err error) {
 		return changed, err
 	}
 
-	if cfg.Reload && changed {
+	if cfg.Reload && (changed || cfg.ForceReload) {
 		if err := systemd_renderer.Reload(ctx, cfg.Log, serviceName); err != nil {
 			return changed, err
 		}
