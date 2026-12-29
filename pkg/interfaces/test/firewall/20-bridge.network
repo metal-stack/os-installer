@@ -3,6 +3,7 @@
 Name=bridge
 
 [Network]
+IPv6AcceptRA=no
 VLAN=vlan3981
 VLAN=vlan3982
 VLAN=vlan104009
