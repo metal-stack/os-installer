@@ -3,6 +3,7 @@
 Name=bridge
 
 [Network]
+IPv6AcceptRA=no
 {{- range .EVPNIfaces }}
 VLAN=vlan{{ .VrfID }}
 {{- end }}
