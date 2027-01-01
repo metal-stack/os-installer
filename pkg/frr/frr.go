@@ -29,8 +29,10 @@ const (
 
 	// ShortestDistance is the distance of a firewall that attracts the traffic.
 	ShortestDistance uint8 = 0
-	// LongestDistance is the longest distance that a firewall can have.
-	LongestDistance uint8 = 8
+	// LongestDistance is the longest distance that a firewall can have, in additional hops.
+	// It is used at boot, when the distances of the other firewalls are not known yet. So, it has to be longer than
+	// every distance that the firewall-controller configures for a firewall that may carry traffic (at most 4 x 9 hops).
+	LongestDistance uint8 = 45
 
 	// defaultFrrVersion holds a string that is used in the frr.conf to define the FRR version.
 	defaultFrrVersion = "8.5"
@@ -51,8 +53,8 @@ var (
 
 type (
 	Config struct {
-		Log      *slog.Logger
-		Reload   bool
+		Log    *slog.Logger
+		Reload bool
 		// ForceReload also reloads if the configuration has not changed, e.g. because the previous reload has failed.
 		ForceReload bool
 		Validate    bool
@@ -63,6 +65,7 @@ type (
 
 		// Distance extends the AS path of all routes that a firewall announces from its VRFs by the given amount of ASNs.
 		// The longer the distance, the less a firewall attracts traffic. It has no effect on machines.
+		// This is the actual amount of hops, not the distance that the firewall-controller-manager assigns.
 		Distance uint8
 		// WriteBootConfig additionally writes a configuration with the longest distance, which is used when the frr service starts.
 		// This prevents that a firewall attracts traffic after a reboot before it has got its distance and rules.

@@ -486,7 +486,7 @@ func TestRender_Distance(t *testing.T) {
 	two, boot, err := render(2, true)
 	require.NoError(t, err)
 	assert.Contains(t, two, "route-map FIREWALL-DISTANCE permit 10\n set as-path prepend 4200003073 4200003073\n!")
-	assert.Contains(t, boot, " set as-path prepend 4200003073 4200003073 4200003073 4200003073 4200003073 4200003073 4200003073 4200003073\n!")
+	assert.Contains(t, boot, " set as-path prepend"+strings.Repeat(" 4200003073", 45)+"\n!")
 
 	// a change of the distance must only touch the route-map, otherwise routes would be withdrawn
 	assert.Equal(t, shortest, strings.Replace(two, " set as-path prepend 4200003073 4200003073\n", "", 1))
