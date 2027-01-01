@@ -1,10 +1,11 @@
 # zebra-rs instead of FRR on metal-stack machines — gap analysis and plan
 
-> Status: evaluation / not started.
+> Status: machines tested successfully in the mini-lab (user-reported, 2027-01); firewall under evaluation.
 > - First research: 2026-12-03 against zebra-rs 26.12.1.
 > - Machine section re-checked: 2026-12-15 against **v26.12.3** (tag `v26.12.3`, commit `69eda4c`), by reading the source (`zebra-rs/yang/config.yang`, `zebra-rs/src/bgp/route.rs`, `vtyctl/src/main.rs`). See **Re-check v26.12.3**.
 > - Machine section re-checked again: 2026-12-22 against **v26.12.4** (tag `v26.12.4`, commit `916c1d1`). See **Re-check v26.12.4**.
 > - `redistribute kernel` re-checked: 2026-12-22 against zebra-rs **main** (`062b30e`, merge of PR #2922 for issue #2919). **Not in a release yet.** See **Re-check main: `redistribute kernel` merged**.
+> - Firewall re-evaluated and machine gaps re-checked: 2027-01-01 against **v26.12.5** (tag `v26.12.5`, commit `3fa47f2`), by reading the source and the book. Also compared with the hand conversion in `docs/zebra-rs-firewall.conf`. See **Re-check v26.12.5**.
 > - Re-check the zebra-rs gaps before implementing; the project moves fast.
 
 ## Context
@@ -282,8 +283,104 @@ Lab checks if this is pursued (after the machine spike):
 2. `redistribute connected` + `match-interface lo` announces only the loopback.
 3. A prototype leak between two local VRFs using RTs, with prefix filtering. Check that private prefixes are not announced via the external VRF.
 
+## Re-check v26.12.5 (2027-01-01)
+
+zebra-rs 26.12.5 (2026-12-31) closes several gaps raised in this evaluation. Several of the fixes were contributed by @majst01.
+
+### Machine impact (short)
+- **Outbound policy ordering is now as in FRR.** The outbound policy runs before the local AS is prepended (upgrade note; the comment at `route.rs:18733` now says "AS_PATH: `ebgp_egress_aspath`, after the outbound policy"). **`^$` is correct again, and the `^<ASN>$` workaround from the earlier re-checks is now wrong:** it would match nothing. `pkg/zebra-rs/test/zebra-rs.conf.machine` already uses `^$`. AS-path patterns also match 4-octet ASes in asplain now, as FRR does.
+- **Offline validation exists:** `zebra-rs --check-config FILE` (and `--dump-schema`). This closes the "no offline validation" gap, so os-installer can keep `Validate: true`.
+- **Debian 13 (trixie) packages** for amd64/arm64. This closes the packaging gap.
+- **IPv4 device routes without a gateway** (`ip route add 10.244.0.12 dev lxc0`) are now **kernel** routes, no longer connected ones, the same as FRR. The machine config needs `redistribute kernel`, which `zebra-rs.conf.machine` already has.
+- **`redistribute kernel` (default instance) and `redistribute dhcp`** are released.
+- **Unnumbered interop with FRR:** IPv4 routes on an unnumbered session no longer carry an IPv4 NEXT_HOP, which FRR refused to install, and all Extended Next Hop capabilities in an OPEN are read.
+- **Block format:** a value containing `^`, `$`, `[` or a leading `_` now survives a save and restart. Before, `^$` could silently become an empty string.
+- Still open for machines: the reload hook (`ExecReload`), the RA interval knob, the VRF device sweep (not relevant on VRF-less machines).
+
+### Firewall: what changed in 26.12.5
+- **VRF import/export policies:** `router bgp vrf X afi-safi ipv4|ipv6|evpn policy import|export` (book `ch-05-00-policy.md`, "The routes a VRF imports and exports").
+  - `match` sees the route as received, **with its route targets**, so an `ext-community-set` with `rt:ASN:NN` members can identify where a route came from.
+  - Denied routes stay in the VPN/EVPN table.
+  - `ipv4`/`ipv6` policies cover VPN (leaked) routes, `evpn` covers Type-5 routes. Neither stands in for the other.
+- **Separate route targets for the fabric and for VPN/leaking:** `vrf X evpn route-target import|export` applies to Type-5 routes only. With it set, `vrf X ipv4|ipv6 route-target` applies to VPN routes only (`config.yang`, VRF container `evpn`). This removes the concern in `docs/zebra-rs-firewall.conf` that leak RTs would also import every fabric route with that RT.
+- **`router bgp vrf X evpn` moved to `router bgp vrf X afi-safi evpn`.** The old path (used in `docs/zebra-rs-firewall.conf`) is still accepted with a warning.
+- **`afi-safi evpn default-encapsulation vxlan`** on a neighbor/neighbor-group reads a Type-5 route without the Encapsulation community as VXLAN. Before, its VNI was taken for an MPLS label. This may matter for SONiC interop.
+- **Type-5 next-hop resolution:** a VRF uses a Type-5 route only while its next hop resolves, and a default route doesn't count. The remote VTEPs must be reachable via specific underlay routes (they are: /32 loopbacks from the fabric).
+- **Policy fixes:** `additive`/`delete` of `set community` were lost when committed together with the name. Deleted matches and edited sets now take effect.
+- `gateway-pe` (EVPN fabric ↔ VPN core in one VRF) was added, with D-PATH. See the leak model below for why this may matter.
+
+### Firewall construct mapping, v26.12.5
+(Replaces the status column of **Firewall findings → Construct mapping**, which was written against 26.12.1 under the wrong RFC 9067 assumption.)
+
+| FRR construct | zebra-rs v26.12.5 | Status (was) |
+|---|---|---|
+| `vrf vrfX` / `vni X` | `vrf X` + `router bgp vrf X afi-safi evpn l3vni X`. Existing systemd-networkd VRF/VXLAN/bridge devices are used | ✅ (✅) |
+| VRF devices owned by systemd-networkd | zebra-rs claims every VRF device in its namespace: unnamed ones are swept after 120 s and named ones are removed on stop (26.12.3). The only opt-out is `--feature sonic` (`rib.vrf_devices_foreign`, `src/main.rs:334`), which also changes other behaviour | ⚠ **gap**: ask upstream for a standalone "VRF devices are foreign" flag (new) |
+| router MAC | `afi-safi evpn router-mac` (it must be the MAC of the VXLAN bridge; without it no Type-5 is advertised) | ⚠ must be rendered (✅) |
+| encapsulation | `encapsulation vxlan` (the default is still `mpls`) | ⚠ manual (⚠) |
+| `neighbor FABRIC … interface` + `l2vpn evpn activate` | `neighbor-group FABRIC { afi-safi evpn { enabled true; } }` + `interface-neighbor lanX { neighbor-group FABRIC; }`. Interface-neighbors inherit the group's MP families ("it drives every inheritable attribute (afi-safi today)", `src/bgp/interface_neighbor.rs:257`). No BDD test covers EVPN on an unnumbered peer | ⚠ plausible from the code, **lab** (❓) |
+| `advertise-all-vni` | `afi-safi evpn advertise-all-vni true` | ✅ (✅) |
+| `router bgp ASN vrf X` + `router-id` | `router bgp vrf X router-id` | ✅ (✅) |
+| `multipath-relax` per VRF | still not available per VRF (`zebra-bgp-multipath.yang` augments only the global `afi-safi`) | ❌ gap (❌) |
+| `redistribute connected` per VRF | ✅; a per-VRF redistribute has no `policy` leaf (not needed) | ✅ (✅) |
+| Type-5 `advertise ipv4\|ipv6 unicast` | `afi-safi evpn advertise-ipv4\|ipv6 true` + `rd` + `vrf X evpn route-target` (explicit; no FRR-style auto RT). `docs/zebra-rs-firewall.conf` derives the RT as `<AS & 0xffff>:<VNI>`, matching FRR | ⚠ manual, interop risk (⚠) |
+| `redistribute connected route-map LOOPBACKS` (`match interface lo`) | zebra-rs policies still have **no `match interface`** (match leaves: prefix-set, community, ext-community, large-community, as-path, next-hop, med, as-path-len(-uniq), local-preference, weight, origin, tag, rpki, aspa, color, evpn). Workaround: a `prefix-set` of the loopback addresses (router-id /32 + lo IPv6 /128), as in `docs/zebra-rs-firewall.conf` | ⚠ workaround (❓) |
+| `only-self-out` (`^$`) | `^$` works (26.12.5 ordering fix). A neighbor-group policy applies to every family, so EVPN routes need explicit permit entries (`match evpn route-type …`), as `docs/zebra-rs-firewall.conf` does. Since 26.12.5 an entry with `match evpn` no longer matches unicast routes | ✅ (❌) |
+| `import vrf vrfY` (local leak) | RT-based local leak through the VPN table: source VRF exports `vrf Y ipv4\|ipv6 route-target export`, target VRF imports it (`releak_retagged_v4` → `BgpVrfMsg::ImportV4 { source: Vpn }`, `src/bgp/inst.rs:5449`). With `vrf X evpn route-target` set, these RTs stay off the fabric. **Limits:** see leak model below | ⚠ **possible, with open questions** (❌) |
+| `import vrf route-map vrfX-import-map` | `router bgp vrf X afi-safi ipv4\|ipv6 policy import <map>` | ✅ (❌) |
+| `match source-vrf vrfY` | `match ext-community <set>` with `rt:<leak-RT of vrfY>`: each source VRF exports a unique leak RT | ✅ via RT (❌) |
+| `ip/ipv6 prefix-list … permit\|deny … le 32` | `prefix-set` with `le`. FRR's deny-before-permit entries (`deny 185.1.2.3/32` before `permit 185.1.2.0/24`) become a separate prefix-set with an earlier `action deny` entry | ⚠ restructure (⚠) |
+| `set community additive no-export` | `set community { name …; additive; }` (the 26.12.5 fix makes `additive` reliable). NO_EXPORT is honoured on egress (`route.rs:18430`, RFC 1997), so a leaked private prefix tagged no-export stays off eBGP peers (the leaves), as in FRR. Check that this also applies to Type-5 egress | ⚠ lab (❌) |
+| `no bgp enforce-first-as` | enforce-first-as is opt-in | ✅ (✅) |
+
+### Leak model with zebra-rs (proposal for `routemap.go`)
+```
+vrf:
+- name: vrf3981                          # private primary
+  evpn: {route-target: {import: ["<AS16>:3981"], export: ["<AS16>:3981"]}}   # fabric
+  ipv4: {route-target: {export: ["65535:3981"], import: ["65535:104009", "65535:104010", "65535:3982"]}}  # local leak
+ext-community-set:
+- {name: FROM-vrf104009, members: ["rt:65535:104009"]}
+policy:
+- name: vrf3981-import-map               # = FRR route-map vrf3981-import-map
+  entry:
+  - {number: 10, action: permit, match: {ext-community: FROM-vrf3982,   prefix-set: vrf3981-import-from-vrf3982}}
+  - {number: 25, action: deny,   match: {ext-community: FROM-vrf104009, prefix-set: vrf3981-import-from-vrf104009-deny}}
+  - {number: 30, action: permit, match: {ext-community: FROM-vrf104009, prefix-set: vrf3981-import-from-vrf104009}}
+  - {number: 40, action: deny}
+router: {bgp: {vrf: [{name: vrf3981, afi-safi: {ipv4: {policy: {import: vrf3981-import-map}}}}]}}
+```
+(`65535:<vni>` is only an example of a box-local leak RT namespace. It must not collide with the fabric RTs. The no-export entries add `set: {community: {name: NO-EXPORT, additive: true}}`.)
+
+**Open questions, lab and/or upstream, in order of importance:**
+
+Questions 1–4 were asked upstream on 2027-01-01: [zebra-rs#3018](https://github.com/zebra-rs/zebra-rs/issues/3018). VRF device ownership (question 5 of the gap table) is deferred until #3018 has an answer.
+1. **Routes a VRF learned from the fabric are not leaked.** The local leak only takes the source VRF's **originated** rows (`ORIGINATED_PEER`, `src/bgp/inst.rs` around line 5590). FRR `import vrf` leaks the source VRF's best routes, including EVPN-learned ones. metal-stack depends on that: the **default route** of the internet VRF, learned via Type-5 from the exit routers, is leaked into the private VRF.
+2. **Leaked routes are not re-advertised as Type-5.** "An ordinary VRF never re-originates an imported route" (`vrf_exports`, `src/bgp/vrf/inst.rs` around line 548). metal-stack depends on that: the tenant's public prefixes leaked into the internet VRF must be announced from there to the fabric, and the private VRF announces the leaked default route to its leaves.
+   - **Possible answer for 1 and 2:** `gateway-pe true` re-exports EVPN-imported routes to the VPN table and VPN-imported routes to EVPN ("a route from one side goes to the other and not back to its own", book `ch-02-06`). That is exactly the FRR `import vrf` + Type-5 behaviour, but it uses a feature built for a fabric↔VPN-core gateway, with D-PATH loop protection designed for that case. Ask upstream whether `gateway-pe` is meant to work for local leaks between EVPN VRFs, or whether a dedicated `import vrf` is planned.
+3. **Do VXLAN VRFs export to the VPN table at all** (rd set, `encapsulation vxlan`, no VPNv4 neighbors)? The local leak runs through the VPN table keyed by RD. Not determined from the code; lab.
+4. **NO_EXPORT on Type-5 egress** (see table).
+5. **EVPN over unnumbered interface-neighbors** against SONiC leaves (see table).
+
+### Firewall gap status
+
+| Gap (from **Firewall verdict**) | 26.12.1 | 26.12.5 |
+|---|---|---|
+| `import vrf` with a route-map | ❌ | ⚠ RT leak + VRF import policy; open questions 1–3 |
+| `match source-vrf` | ❌ | ✅ via per-VRF leak RT + `match ext-community` |
+| `set community no-export` | ❌ | ✅ set works; ⚠ honouring on Type-5 egress in the lab |
+| AS-path `^$` | ❌ | ✅ |
+| `match interface lo` | ❓ | ⚠ prefix-set workaround |
+| per-VRF `multipath-relax` | ❌ | ❌ |
+| EVPN on `interface-neighbor` | ❓ | ⚠ inherited from the group per the code; lab |
+| auto RD/RT for Type-5 | ❌ | ❌ explicit (renderable) |
+| VRF device ownership vs systemd-networkd | — | ⚠ only `--feature sonic` |
+| offline validation / Debian 13 | ❌ | ✅ `--check-config` / trixie packages |
+
 ## Verdict
-For machines (as of v26.12.4 + zebra-rs main `062b30e`) it is **close, but not a drop-in replacement**:
+**Update 2027-01-01 (v26.12.5):** machines tested successfully in the mini-lab (user-reported). The `^<ASN>$` workaround below is obsolete, because `^$` works again. Offline validation (`--check-config`) and Debian 13 packages exist. Remaining for machines: the reload hook and the RA interval knob. See **Re-check v26.12.5**.
+
+Earlier verdict, for history. For machines (as of v26.12.4 + zebra-rs main `062b30e`) it is **close, but not a drop-in replacement**:
 - **Resolved:** the AS-path filter and `set weight` exist in zebra-rs's own policy language. The first research missed it.
 - **Workaround needed:** `only-self-out` must match `^<ASN>$` instead of `^$`, because the outbound policy runs after the local-AS prepend. This comes from reading the code and needs a lab test.
 - **Resolved upstream (not released yet):** `redistribute kernel` in the default instance, merged on main (PR #2922, our issue #2919). Differences from FRR: `proto dhcp` routes are not kernel routes, and IPv4 device-only routes count as connected. Neither matters for the machine config.
@@ -291,7 +388,9 @@ For machines (as of v26.12.4 + zebra-rs main `062b30e`) it is **close, but not a
 - **Remaining ops gaps:** no Debian 13 package, no offline validation, no reload hook.
 - **New risk:** zebra-rs deletes VRF devices it doesn't own.
 
-For firewalls it is **not feasible today**. The EVPN/VXLAN basics exist, but local VRF route leaking with filtering (`import vrf` + route-map, `match source-vrf`) does not exist. Setting `no-export` is possible since the policy-language correction, but whether NO_EXPORT is honoured towards eBGP is unverified. That is the core of tenant isolation. See **Firewall findings**.
+For firewalls (as of v26.12.5) it is **possible in principle, but not proven**. 26.12.5 brings VRF import/export policies, route-target matching (which stands in for `match source-vrf`), separate fabric and leak RTs, a working `^$` and reliable `set community additive`. The open point is the leak semantics: zebra-rs leaks only a VRF's own originated routes and doesn't re-advertise leaked routes as Type-5, unless `gateway-pe` is used for this (unverified, ask upstream). Plus VRF device ownership versus systemd-networkd, and EVPN over unnumbered sessions. See **Re-check v26.12.5 → Leak model**.
+
+Earlier firewall verdict (26.12.1), for history: it is **not feasible today**. The EVPN/VXLAN basics exist, but local VRF route leaking with filtering (`import vrf` + route-map, `match source-vrf`) does not exist. Setting `no-export` is possible since the policy-language correction, but whether NO_EXPORT is honoured towards eBGP is unverified. That is the core of tenant isolation. See **Firewall findings**.
 
 ## Plan
 ### Phase 0: spike in the lab (no os-installer code)
@@ -320,14 +419,14 @@ For firewalls it is **not feasible today**. The EVPN/VXLAN basics exist, but loc
   - the `routerID()` logic (`frr.go:178-190`)
   - `network.PrivatePrimaryNetwork()`
 - New template `zebrars.machine.tpl`, rendered to `/etc/zebra-rs/zebra-rs.conf`.
-- Validator: no-op for now, or a netns-based check if upstream adds `--check`.
-- The template renders `as-path-set SELF` from `.ASN` (`^<ASN>$`), not as the literal `^$` the FRR template uses.
+- Validator: `zebra-rs --check-config <staging file>` (v26.12.5+), the same pattern as `vtysh --dryrun` in `frr.go:193-201`.
+- The template renders `as-path-set SELF` as `^$`, the same as FRR (v26.12.5+; the earlier `^<ASN>$` workaround is obsolete).
 - Reload: run `vtyctl apply` instead of the dbus reload.
 - `pkg/installer/os/common/configure_network.go`: pick the daemon by `exec.LookPath("zebra-rs")`, or add an explicit install.yaml field; FRR stays the default.
 - Make `tailscaled.service.tpl` depend on whichever routing daemon is in use.
 - Tests: golden file `pkg/zebrars/test/zebra-rs.conf.machine`, using the same table-driven pattern as `frr_test.go:357-440`.
 - metal-images, outside this repo: an image variant that installs zebra-rs instead of FRR.
-- Pin a zebra-rs release that contains PR #2922 (the first one after v26.12.4).
+- Pin zebra-rs ≥ v26.12.5 (`redistribute kernel`, `^$` ordering, `--check-config`, Debian 13).
 
 ## Verification
 - Phase 0: in the lab, `vty` `show bgp summary`, `ip route show` (ECMP legs via lan0/lan1), a no-transit check on the TOR RIB, and a LOCAL peer route preference test.
