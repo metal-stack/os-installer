@@ -1,0 +1,88 @@
+logging:
+  output: syslog
+system:
+  hostname: machine
+router:
+  bgp:
+    global:
+      as: 4200003073
+      router-id: 10.0.17.2
+    afi-safi:
+      - name: ipv4
+        bestpath:
+          as-path:
+            multipath-relax: true
+        maximum-paths: 64
+        redistribute:
+          kernel: {}
+          connected: {}
+      - name: ipv6
+        bestpath:
+          as-path:
+            multipath-relax: true
+        maximum-paths: 64
+        redistribute:
+          kernel: {}
+          connected: {}
+    dynamic-neighbors:
+      listen-range:
+        - prefix: 0.0.0.0/0
+          neighbor-group: LOCAL
+    interface-neighbor:
+      - interface: lan0
+        timers:
+          hold-time: 8
+        neighbor-group: TOR
+        remote-as: external
+      - interface: lan1
+        timers:
+          hold-time: 8
+        neighbor-group: TOR
+        remote-as: external
+    neighbor-group:
+      - name: TOR
+        policy:
+          out: only-self-out
+        afi-safi:
+          - name: ipv4
+            enabled: true
+          - name: ipv6
+            enabled: true
+      - name: LOCAL
+        policy:
+          in: local-in
+        remote-as: 4200003073
+        afi-safi:
+          - name: ipv4
+            enabled: true
+    tracing:
+      packet:
+        update: {}
+as-path-set:
+  - name: SELF
+    members:
+      - ^$
+interface:
+  - if-name: lan0
+    ipv6:
+      router-advertisements:
+        send-advertisements: true
+  - if-name: lan1
+    ipv6:
+      router-advertisements:
+        send-advertisements: true
+policy:
+  - name: local-in
+    entry:
+      - number: 10
+        set:
+          weight: 32768
+        action: permit
+  - name: only-self-out
+    entry:
+      - number: 10
+        match:
+          as-path: SELF
+        action: permit
+      - number: 99
+        action: deny
