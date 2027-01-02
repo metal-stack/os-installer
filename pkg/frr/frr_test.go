@@ -440,6 +440,28 @@ func TestRender(t *testing.T) {
 	}
 }
 
+// Without the weight, a machine that ignores the path length prefers the route of another machine for the same service IP
+// and stops announcing its own one.
+func TestRender_machineIgnoresPathLengthOnlyWithWeight(t *testing.T) {
+	fs := afero.Afero{Fs: afero.NewMemMapFs()}
+
+	_, err := Render(t.Context(), &Config{
+		Log:        slog.Default(),
+		fs:         fs,
+		Network:    network.New(machineAllocation),
+		FRRVersion: semver.MustParse("10.4.1"),
+	})
+	require.NoError(t, err)
+
+	content, err := fs.ReadFile(frrConfigPath)
+	require.NoError(t, err)
+
+	config := string(content)
+	require.Contains(t, config, "\n bgp bestpath as-path ignore\n")
+	assert.Contains(t, config, "\n neighbor LOCAL route-map local-in in\n")
+	assert.Contains(t, config, "\nroute-map local-in permit 10\n  set weight 32768\n")
+}
+
 func mustReadExpected(name string) string {
 	tpl, err := expectedFrrFiles.ReadFile(path.Join("test", name))
 	if err != nil {
