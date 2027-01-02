@@ -3,6 +3,7 @@ package frr
 import (
 	"embed"
 	"log/slog"
+	"net/netip"
 	"path"
 	"strings"
 	"testing"
@@ -506,4 +507,16 @@ func TestWriteBootDropIn(t *testing.T) {
 [Service]
 ExecStartPre=-/usr/bin/cp /etc/frr/frr.conf.boot /etc/frr/frr.conf
 `, string(content))
+}
+
+func Test_isRoutedWithoutNAT(t *testing.T) {
+	for prefix, want := range map[string]bool{
+		"10.0.0.0/22":        false,
+		"100.64.0.0/22":      false,
+		"2a02:c00:20::/64":   true,
+		"fd00:1234:5::/64":   false, // unique local address
+		"2001:db8:0:10::/96": true,
+	} {
+		assert.Equal(t, want, isRoutedWithoutNAT(netip.MustParsePrefix(prefix)), prefix)
+	}
 }

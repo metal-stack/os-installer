@@ -148,10 +148,24 @@ func importRulesForNetwork(cfg *Config, network *apiv2.MachineNetwork) (*importR
 				}
 			}
 		}
-		i.ImportPrefixesNoExport = prefixesOfNetworks(nets)
+
+		for _, prefix := range prefixesOfNetworks(nets) {
+			if isRoutedWithoutNAT(prefix.Prefix) {
+				i.ImportPrefixes = append(i.ImportPrefixes, prefix)
+			} else {
+				i.ImportPrefixesNoExport = append(i.ImportPrefixesNoExport, prefix)
+			}
+		}
 	}
 
 	return &i, nil
+}
+
+// isRoutedWithoutNAT returns true for prefixes that have to be announced beyond the leaf switches, because the firewall
+// does not translate their addresses. This is the case for IPv6, except for unique local addresses, which are not
+// reachable from external networks.
+func isRoutedWithoutNAT(prefix netip.Prefix) bool {
+	return prefix.Addr().Is6() && !prefix.Addr().IsPrivate()
 }
 
 func (i *importRule) prefixLists() []ipPrefixList {
