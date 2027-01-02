@@ -31,13 +31,10 @@ func (d *CommonTasks) ConfigureNetwork(ctx context.Context) error {
 
 	if d.hasFirewallController() {
 		// other firewalls may already carry traffic, so the firewall must not attract any
-		// until the firewall-controller has configured the rules and the actual distance
+		// until the firewall-controller has configured the rules and the actual distance.
+		// This only affects the first boot. For later ones, the firewall-controller writes the boot configuration,
+		// because older versions do not support distances and would not reset it.
 		frrConfig.Distance = frr.LongestDistance
-		frrConfig.WriteBootConfig = true
-
-		if err := frr.WriteBootDropIn(ctx, d.log, d.fs); err != nil {
-			return fmt.Errorf("unable to write frr drop-in: %w", err)
-		}
 	}
 
 	if _, err := frr.Render(ctx, frrConfig); err != nil {
