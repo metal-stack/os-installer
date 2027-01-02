@@ -1297,6 +1297,7 @@ flow-timeouts:
 stream:
   memcap: 64mb
   checksum-validation: yes      # reject wrong csums
+  midstream: true               # pick up connections that were established over another firewall
   inline: auto                  # auto will use inline mode in IPS mode, yes or no set it statically
   reassembly:
     memcap: 256mb

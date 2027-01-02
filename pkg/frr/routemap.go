@@ -16,6 +16,8 @@ const (
 	permit accessPolicy = "permit"
 	// deny defines an access policy that forbids access.
 	deny accessPolicy = "deny"
+
+	distanceRouteMapName = "FIREWALL-DISTANCE"
 )
 
 type (
@@ -146,10 +148,24 @@ func importRulesForNetwork(cfg *Config, network *apiv2.MachineNetwork) (*importR
 				}
 			}
 		}
-		i.ImportPrefixesNoExport = prefixesOfNetworks(nets)
+
+		for _, prefix := range prefixesOfNetworks(nets) {
+			if isRoutedWithoutNAT(prefix.Prefix) {
+				i.ImportPrefixes = append(i.ImportPrefixes, prefix)
+			} else {
+				i.ImportPrefixesNoExport = append(i.ImportPrefixesNoExport, prefix)
+			}
+		}
 	}
 
 	return &i, nil
+}
+
+// isRoutedWithoutNAT returns true for prefixes that have to be announced beyond the leaf switches, because the firewall
+// does not translate their addresses. This is the case for IPv6, except for unique local addresses, which are not
+// reachable from external networks.
+func isRoutedWithoutNAT(prefix netip.Prefix) bool {
+	return prefix.Addr().Is6() && !prefix.Addr().IsPrivate()
 }
 
 func (i *importRule) prefixLists() []ipPrefixList {
@@ -319,6 +335,26 @@ func (i *importRule) routeMaps() []routeMap {
 	result = append(result, routeMap)
 
 	return result
+}
+
+// distanceRouteMap returns the route-map for the routes that a firewall announces to the EVPN.
+//
+// It is applied at the export of a VRF such that it covers the routes that were imported from other VRFs and
+// the connected ones (e.g. IPs for SNAT). The route-map is also required for the shortest distance: if it was
+// only referenced on demand, changing the distance would withdraw all routes for a moment.
+func distanceRouteMap(asn int64, distance uint8) routeMap {
+	rm := routeMap{
+		Name:   distanceRouteMapName,
+		Policy: permit,
+		Order:  routeMapOrderSeed,
+	}
+
+	if distance > 0 {
+		asns := slices.Repeat([]string{fmt.Sprintf("%d", asn)}, int(distance))
+		rm.Entries = append(rm.Entries, "set as-path prepend "+strings.Join(asns, " "))
+	}
+
+	return rm
 }
 
 func routeMapName(vrfName string) string {

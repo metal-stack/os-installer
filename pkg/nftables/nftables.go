@@ -226,12 +226,20 @@ func getSNAT(cfg *Config) ([]snat, error) {
 			if err != nil {
 				return nil, fmt.Errorf("unable to determine address family: %w", err)
 			}
+			if af != "ip" {
+				// IPv6 is not translated, the node network is announced instead
+				continue
+			}
 
 			sources = append(sources, addrSpec{
 				Address:       pfx,
 				AddressFamily: af,
 			})
 			cfg.Log.Debug("getSNAT", "network", n.Network, "prefixes", pfx, "af", af)
+		}
+
+		if len(sources) == 0 {
+			continue
 		}
 
 		s := snat{
