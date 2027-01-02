@@ -25,6 +25,12 @@ no zebra nexthop kernel enable
 router bgp {{ .ASN }}
  bgp router-id {{ .RouterID }}
  bgp bestpath as-path multipath-relax
+{{- /*
+  Use both leaf switches, even if one of them announces a longer path, e.g. because a firewall lost one of its links.
+  Otherwise, the traffic moves to a single port, and Linux drops the masqueraded connections of pods that used the other one.
+  This requires the weight in the route-map local-in, see below.
+*/}}
+ bgp bestpath as-path ignore
  neighbor TOR peer-group
  neighbor TOR remote-as external
  neighbor TOR timers 2 8
@@ -51,6 +57,10 @@ router bgp {{ .ASN }}
 !
 bgp as-path access-list SELF permit ^$
 !
+{{- /*
+  Prefer the routes of local speakers, e.g. for service IPs. As the path length is ignored, the machine would otherwise
+  select the route of another machine for the same IP and stop announcing its own one.
+*/}}
 route-map local-in permit 10
   set weight 32768
 !

@@ -23,6 +23,7 @@ no zebra nexthop kernel enable
 router bgp 4200003073
  bgp router-id 10.0.17.2
  bgp bestpath as-path multipath-relax
+ bgp bestpath as-path ignore
  neighbor TOR peer-group
  neighbor TOR remote-as external
  neighbor TOR timers 2 8
